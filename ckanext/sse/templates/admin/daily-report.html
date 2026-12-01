@@ -31,4 +31,24 @@
       </ul>
     {% endfor %}
   {% endif %}
+
+  <h2>{{ _('Commits to the content repository') }}</h2>
+  <p class="text-muted">
+    {{ _('Changes made to the portal static content on this day:') }} {{ content_repo }}
+  </p>
+  {% if commits is none %}
+    <p>{{ _('The commits could not be loaded right now. Please try again later.') }}</p>
+  {% elif not commits %}
+    <p>{{ _('No commits were made on this day.') }}</p>
+  {% else %}
+    <ul>
+      {% for commit in commits %}
+        <li>
+          {{ commit.time[11:16] }} UTC
+          <strong>{{ commit.author }}</strong>:
+          {% if commit.url %}<a href="{{ commit.url }}">{{ commit.message }}</a>{% else %}{{ commit.message }}{% endif %}
+        </li>
+      {% endfor %}
+    </ul>
+  {% endif %}
 {% endblock %}

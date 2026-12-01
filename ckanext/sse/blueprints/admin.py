@@ -1,4 +1,9 @@
+import datetime
+import logging
+import os
 from typing import cast
+
+import requests
 
 import ckan.lib.base as base
 import ckan.logic as logic
@@ -9,6 +14,8 @@ from ckan.types import Context
 from flask import Blueprint
 
 from ckanext.sse import account_lifecycle, password_policy
+
+log = logging.getLogger(__name__)
 
 blueprint = Blueprint("ssen-admin", __name__, url_prefix="/ckan-admin")
 
@@ -158,16 +165,79 @@ def daily_report_index() -> str:
     # sysadmin-only on its own, and returns an errors dict (not a list) if not.
     result = logic.get_action("daily_report_activity")(context, {})
     users = result if isinstance(result, list) else []
+    day = _yesterday()
+    repo = _content_repo()
     return base.render(
         "admin/daily-report.html",
-        extra_vars={"users": users, "report_date": _yesterday()},
+        extra_vars={
+            "users": users,
+            "report_date": day,
+            "content_repo": repo,
+            "commits": _content_commits(repo, day),
+        },
     )
 
 
 def _yesterday():
-    import datetime
     # The action reports the previous server day (datetime.date.today() - 1).
     return datetime.date.today() - datetime.timedelta(days=1)
+
+
+def _content_repo():
+    # Same repository the Prefect daily report email counts commits for
+    # (its `ssen_repo_to_get_commits` variable).
+    return os.environ.get("CKANEXT__SSE__DAILY_REPORT_REPO") or "datopian/ssen-content"
+
+
+def _content_commits(repo, day):
+    """Commits made to the static content repository on ``day`` (UTC).
+
+    Returns a list of dicts (author, message, time, url), or None when GitHub
+    could not be reached: the page then says so rather than failing, since the
+    CKAN activity above is useful on its own.
+    """
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "ckanext-sse-daily-report",
+    }
+    # The repository is public, so a token is optional; it only raises the
+    # rate limit.
+    token = os.environ.get("CKANEXT__SSE__DAILY_REPORT_GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    since = datetime.datetime.combine(day, datetime.time.min)
+    until = since + datetime.timedelta(days=1)
+    try:
+        response = requests.get(
+            "https://api.github.com/repos/{}/commits".format(repo),
+            params={
+                "since": since.isoformat() + "Z",
+                "until": until.isoformat() + "Z",
+                "per_page": 100,
+            },
+            headers=headers,
+            timeout=10,
+        )
+        response.raise_for_status()
+        raw = response.json()
+    except Exception as e:
+        # Only the kind of error is logged: the text can include the URL or
+        # response body.
+        log.warning("Could not load content repo commits: %s", type(e).__name__)
+        return None
+    commits = []
+    for item in raw if isinstance(raw, list) else []:
+        commit = item.get("commit") or {}
+        author = commit.get("author") or {}
+        commits.append({
+            "author": author.get("name") or "Unknown",
+            "message": (commit.get("message") or "").splitlines()[0] if commit.get("message") else "",
+            "time": author.get("date") or "",
+            "url": item.get("html_url") or "",
+        })
+    # GitHub lists newest first; the report reads oldest first like the activity.
+    commits.reverse()
+    return commits
 
 
 blueprint.add_url_rule(

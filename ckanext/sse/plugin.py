@@ -8,7 +8,7 @@ import logging
 from ckanext.sse import action, auth
 from ckanext.sse import cli, upload_security, upload_scan, session_policy, token_scope
 from ckanext.sse import password_policy, login_throttle, account_lifecycle, file_history
-from ckanext.sse import scim, mail_suppression, dashboards, data_access
+from ckanext.sse import scim, mail_suppression, dashboards, data_access, reset_key
 import ckan.authz
 from ckanext.sse.blueprints import dataset, request_access_dashboard, admin, data_reuse
 from .model import (
@@ -96,6 +96,8 @@ class SsePlugin(plugins.SingletonPlugin):
         DashboardGroup.__table__.create(meta.engine, checkfirst=True)
         # No-op unless ckanext.sse.mail_suppressed_users lists accounts.
         mail_suppression.install()
+        # Gives password reset and invite links a lifetime (CKAN 2.10 has none).
+        reset_key.install()
 
     # ITemplateHelpers
     def get_helpers(self):
@@ -105,6 +107,7 @@ class SsePlugin(plugins.SingletonPlugin):
         'get_data_reuse_field_labels': get_data_reuse_field_labels,
         'sse_password_policy_rules': password_policy.policy_rules,
         'sse_resource_file_history': file_history.resource_file_history,
+        'sse_reset_key_ttl_minutes': reset_key.ttl_minutes,
         }
 
     # IPermissionLabels
@@ -331,6 +334,7 @@ class SsePlugin(plugins.SingletonPlugin):
             "data_reuse_delete": auth.data_reuse_delete,
             "datastore_search": data_access.datastore_search,
             "datastore_search_sql": data_access.datastore_search_sql,
+            "user_update": reset_key.user_update,
             **dashboards.get_auth_functions(),
         }
 

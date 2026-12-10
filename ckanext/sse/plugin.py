@@ -8,7 +8,7 @@ import logging
 from ckanext.sse import action, auth
 from ckanext.sse import cli, upload_security, upload_scan, session_policy, token_scope
 from ckanext.sse import password_policy, login_throttle, account_lifecycle
-from ckanext.sse import scim
+from ckanext.sse import scim, reset_key
 import ckan.authz
 from ckanext.sse.blueprints import dataset, request_access_dashboard, admin, data_reuse
 from .model import PackageAccessRequest, FormResponse, UserPasswordHistory
@@ -80,6 +80,8 @@ class SsePlugin(plugins.SingletonPlugin):
             FormResponse.__table__.create(meta.engine)
         if not UserPasswordHistory.__table__.exists(meta.engine):
             UserPasswordHistory.__table__.create(meta.engine)
+        # Gives password reset and invite links a lifetime (CKAN 2.10 has none).
+        reset_key.install()
 
     # ITemplateHelpers
     def get_helpers(self):
@@ -88,6 +90,7 @@ class SsePlugin(plugins.SingletonPlugin):
         'is_admin_of_any_org': is_admin_of_any_org,
         'get_data_reuse_field_labels': get_data_reuse_field_labels,
         'sse_password_policy_rules': password_policy.policy_rules,
+        'sse_reset_key_ttl_minutes': reset_key.ttl_minutes,
         }
 
     # IPermissionLabels
@@ -310,6 +313,7 @@ class SsePlugin(plugins.SingletonPlugin):
             "data_reuse_update": auth.data_reuse_update,
             "data_reuse_delete": auth.data_reuse_delete,
             "datastore_search_sql": auth.datastore_search_sql,
+            "user_update": reset_key.user_update,
         }
 
     # ISignal

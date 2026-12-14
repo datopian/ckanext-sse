@@ -43,3 +43,17 @@ def test_nothing_is_written_when_the_check_fails():
 
 def test_unknown_resource_writes_nothing():
     assert update_resource_extras("no-such-resource", {"scan_status": "clean"}) is False
+
+
+def test_a_failed_reindex_still_reports_the_write(monkeypatch):
+    from ckan.lib import search
+
+    resource = factories.Resource(url="data.csv", url_type="upload", scan_status="pending")
+
+    def broken(self, pkg_dict):
+        raise search.SearchIndexError("solr is down")
+
+    monkeypatch.setattr(search.PackageSearchIndex, "index_package", broken)
+    assert update_resource_extras(resource["id"], {"scan_status": "infected"})
+    model.Session.expire_all()
+    assert model.Resource.get(resource["id"]).extras["scan_status"] == "infected"

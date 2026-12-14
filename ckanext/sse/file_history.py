@@ -2,7 +2,8 @@
 
 ckanext-s3filestore-with-ui never overwrites or deletes a stored file, so each
 saved version of a dataset in the activity stream still points at the file it
-had, by name. This module turns those snapshots into a per-resource list of
+had, by name: ``stored_filename`` when a replacement was stored under another
+name than the one in the (unchanged) url, otherwise the url's file name. This module turns those snapshots into a per-resource list of
 files with when they were uploaded, by whom, and their SHA-256, and records the
 activity that puts a direct upload's checksum into that history.
 """
@@ -14,7 +15,9 @@ import ckan.model as model
 import ckan.plugins as plugins
 import ckan.plugins.toolkit as toolkit
 
-from .upload_security import CHECKSUM_FIELD
+from urllib.parse import urlencode
+
+from .upload_security import CHECKSUM_FIELD, STORED_FILENAME_FIELD
 
 log = logging.getLogger(__name__)
 
@@ -55,9 +58,12 @@ def record_checksum_activity(package_id):
 def resource_file_history(package_id, resource_id):
     """Files of an uploaded resource, newest first.
 
-    Each item: ``filename``, ``url`` (download link, as stored in the
-    snapshot), ``sha256`` (empty while unknown), ``size``, ``uploaded_at``
-    (first snapshot with the file), ``uploaded_by`` and ``current``.
+    Each item: ``filename`` (the stored file's name), ``name`` (the name it
+    is downloaded as: the uploaded name for the current file, a name of its
+    own for an earlier one), ``url`` (download link: the resource's own link
+    for the current file, a link to that exact stored file for earlier ones),
+    ``sha256`` (empty while unknown), ``size``, ``uploaded_at`` (first
+    snapshot with the file), ``uploaded_by`` and ``current``.
     """
     Activity = _activity_model()
     if Activity is None:
@@ -81,8 +87,8 @@ def resource_file_history(package_id, resource_id):
         if not resource or resource.get("url_type") != "upload":
             current = None
             continue
-        url = resource.get("url") or ""
-        filename = os.path.basename(url.split("?")[0])
+        url = (resource.get("url") or "").split("?")[0]
+        filename = resource.get(STORED_FILENAME_FIELD) or os.path.basename(url)
         if not filename:
             continue
         entry = files.get(filename)
@@ -102,6 +108,36 @@ def resource_file_history(package_id, resource_id):
         if resource.get("size"):
             entry["size"] = resource["size"]
         current = filename
-    return [
-        dict(files[name], current=(name == current)) for name in reversed(order)
-    ]
+    history = []
+    current_name = os.path.basename(files[current]["url"]) if current else None
+    for name in reversed(order):
+        entry = dict(files[name], current=(name == current), name=name)
+        if entry["current"]:
+            entry["name"] = current_name
+        else:
+            # The resource link serves the current file; ask for this one.
+            entry["url"] = "{}?{}".format(entry["url"], urlencode({"file": name}))
+            if name == current_name:
+                entry["name"] = _archived_name(resource_id, name, files)
+        history.append(entry)
+    return history
+
+
+def _archived_name(resource_id, filename, stored):
+    """The name s3filestore downloads an earlier file under when it shares
+    its name with the current one: its upload time added, from the stored
+    object, e.g. ``data-20261211-164102.csv``, plus ``-1`` if a replacement
+    stored in the same second has that name."""
+    from . import upload_security as us
+
+    try:
+        head = us._s3().head_object(
+            Bucket=us._bucket(), Key=us._resource_prefix(resource_id) + filename)
+    except Exception:
+        log.warning("Could not read the stored file %s of %s", filename, resource_id)
+        return filename
+    base, extension = os.path.splitext(filename)
+    stamped = "{}-{}".format(base, head["LastModified"].strftime("%Y%m%d-%H%M%S"))
+    if stamped + extension in stored:
+        return "{}-1{}".format(stamped, extension)
+    return stamped + extension

@@ -31,6 +31,9 @@ log = logging.getLogger(__name__)
 
 CHECKSUM_FIELD = "sha256"
 _STASH_KEY = "_sse_upload_sha256"
+# Set by ckanext-s3filestore-with-ui: the object of a replacement stored under
+# another name than the resource url.
+STORED_FILENAME_FIELD = "stored_filename"
 # Set by ckanext-s3filestore-with-ui for a file uploaded straight to the bucket.
 DIRECT_KEY = "s3filestore_direct_upload"
 _CHUNK = 1024 * 1024
@@ -197,19 +200,28 @@ def _resource_prefix(resource_id):
     return "/".join(parts) + "/"
 
 
+def _current_key(resource):
+    """The key the resource's current file is stored under (not checked)."""
+    from ckan.lib.munge import munge_filename
+
+    filename = (resource.extras or {}).get(STORED_FILENAME_FIELD) or munge_filename(
+        os.path.basename(resource.url or ""))
+    return _resource_prefix(resource.id) + filename if filename else None
+
+
 def _object_key(s3, resource):
     """The key of the resource's current file, or None if it is not stored.
 
-    A re-upload under a new filename leaves the previous object in place, so
-    the prefix can hold several files; only the one ``url`` names is current.
+    A re-upload leaves the previous object in place, so the prefix can hold
+    several files. The current one is named by ``stored_filename`` when
+    s3filestore stored a replacement under another name than the one in
+    ``url``, otherwise by ``url``.
     """
     from botocore.exceptions import ClientError
-    from ckan.lib.munge import munge_filename
 
-    filename = munge_filename(os.path.basename(resource.url or ""))
-    if not filename:
+    key = _current_key(resource)
+    if not key:
         return None
-    key = _resource_prefix(resource.id) + filename
     try:
         s3.head_object(Bucket=_bucket(), Key=key)
     except ClientError as e:

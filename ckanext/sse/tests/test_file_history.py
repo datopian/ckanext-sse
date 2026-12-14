@@ -51,7 +51,57 @@ def test_each_file_is_listed_once_newest_first_with_its_checksum():
     ]
     assert history[0]["uploaded_by"] == user["name"]
     assert history[0]["url"].endswith("/download/data-20261106-111618.csv")
+    assert history[1]["url"].endswith("/download/data.csv?file=data.csv")
     assert history[1]["uploaded_at"] < history[0]["uploaded_at"]
+
+
+def test_versions_sharing_one_url_are_told_apart_by_stored_filename():
+    # s3filestore keeps the url when a replacement reuses the name and stores
+    # the new file under a timestamped one, named by stored_filename.
+    user = factories.Sysadmin(password="Tr0mb0ne-Yak!79-quartz")
+    dataset = factories.Dataset(user=user)
+    resource = factories.Resource(
+        package_id=dataset["id"], url="data.csv", url_type="upload",
+        sha256="aaa", user=user,
+    )
+    helpers.call_action(
+        "resource_patch", {"user": user["name"], us._STASH_KEY: "bbb"},
+        id=resource["id"], sha256="bbb",
+        stored_filename="data-20261214-101500.csv")
+
+    history = file_history.resource_file_history(dataset["id"], resource["id"])
+
+    assert [(f["filename"], f["sha256"], f["current"]) for f in history] == [
+        ("data-20261214-101500.csv", "bbb", True),
+        ("data.csv", "aaa", False),
+    ]
+    # The current file uses the resource link; the earlier one asks for its file.
+    assert history[0]["url"].endswith("/download/data.csv")
+    assert history[1]["url"].endswith("/download/data.csv?file=data.csv")
+
+
+def test_current_file_is_named_like_its_link_and_earlier_ones_apart(monkeypatch):
+    import datetime
+    user = factories.Sysadmin(password="Tr0mb0ne-Yak!79-quartz")
+    dataset = factories.Dataset(user=user)
+    resource = factories.Resource(
+        package_id=dataset["id"], url="data.csv", url_type="upload", user=user)
+    helpers.call_action(
+        "resource_patch", {"user": user["name"], us._STASH_KEY: "bbb"},
+        id=resource["id"], sha256="bbb", stored_filename="data-20261214-101500.csv")
+    uploaded = datetime.datetime(2026, 12, 11, 16, 41, 2, tzinfo=datetime.timezone.utc)
+
+    class S3:
+        def head_object(self, Bucket, Key):
+            assert Key.endswith("/data.csv")
+            return {"LastModified": uploaded}
+
+    monkeypatch.setattr(us, "_s3", S3)
+    monkeypatch.setattr(us, "_bucket", lambda: "bucket")
+
+    history = file_history.resource_file_history(dataset["id"], resource["id"])
+
+    assert [f["name"] for f in history] == ["data.csv", "data-20261211-164102.csv"]
 
 
 def test_a_checksum_written_after_the_save_reaches_the_history():

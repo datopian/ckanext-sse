@@ -97,11 +97,20 @@ def test_uploader_ignores_requests_without_a_file(sync_scans):
 
 @pytest.fixture
 def extras(monkeypatch):
-    written = {}
-    monkeypatch.setattr(
-        scan, "update_resource_extra",
-        lambda rid, field, value: written.setdefault(rid, {}).__setitem__(field, value))
+    """Records verdict writes; ``extras.row`` is what ``only_if`` checks."""
+    written = WrittenExtras()
+
+    def write(rid, fields, only_if=None):
+        if only_if is not None and not only_if(written.row):
+            return False
+        written.setdefault(rid, {}).update(fields)
+        return True
+    monkeypatch.setattr(scan, "update_resource_extras", write)
     return written
+
+
+class WrittenExtras(dict):
+    row = None
 
 
 @pytest.fixture
@@ -162,6 +171,31 @@ def test_stale_save_does_not_undo_the_scan_result(saved):
     scan.before_change({}, resource)
     assert resource == _stale(scan_status="clean", scanned_at="later", sha256=DATA_SHA,
                               datastore_active=True)
+
+
+def test_whole_dataset_save_does_not_undo_the_scan_result(saved):
+    # package_update runs no resource hook, only the uploader for each resource
+    saved.extras = {"scan_status": "clean", "scanned_at": "later", "sha256": DATA_SHA}
+    resource = _stale(scan_status="pending", sha256="old")
+    assert scan.UploadScanPlugin().get_resource_uploader(resource) is None
+    assert resource == _stale(scan_status="clean", scanned_at="later", sha256=DATA_SHA)
+
+
+def test_adopted_direct_upload_keeps_its_new_scan_fields(saved):
+    saved.extras = {"scan_status": "clean", "sha256": DATA_SHA}
+    resource = _stale(scan_status="pending", sha256="")
+    resource[scan.ADOPTED_KEY] = object()
+    scan.UploadScanPlugin().get_resource_uploader(resource)
+    assert resource["scan_status"] == "pending" and resource["sha256"] == ""
+
+
+@pytest.mark.parametrize("marker", ["x", 1, True, {"stored": "a.csv"}, ["a"]])
+def test_a_client_cannot_fake_the_direct_upload_marker(saved, marker):
+    saved.extras = {"scan_status": "infected", "scan_signature": "Eicar-Signature"}
+    resource = _stale(scan_status="clean")
+    resource[scan.ADOPTED_KEY] = marker
+    scan.UploadScanPlugin().get_resource_uploader(resource)
+    assert resource["scan_status"] == "infected"
 
 
 def test_stale_save_does_not_undo_a_detection(saved):
@@ -255,6 +289,9 @@ def stored(monkeypatch, extras):
     monkeypatch.setattr(us, "_s3", lambda: s3)
     monkeypatch.setattr(us, "_bucket", lambda: "bucket")
     monkeypatch.setattr(us, "_object_key", lambda s3, r: "resources/res-1/routes.zip")
+    # The row the verdict is written to still names the scanned file.
+    extras.row = SimpleNamespace(id=RID, url="routes.zip", extras={})
+    monkeypatch.setattr(us, "_resource_prefix", lambda rid: "resources/res-1/")
     monkeypatch.setattr(scan, "_clamd", lambda: env.clamd)
     monkeypatch.setattr(scan, "_notify", env.alerts.append)
     monkeypatch.setattr(scan, "_audit", lambda status, msg, r, **kw: env.audits.append(status))
@@ -392,3 +429,36 @@ def test_direct_upload_replaced_mid_scan_takes_no_action(stored, extras):
     stored.clamd.instream = replace_then_scan
     assert scan.scan_resource(RID, None, '"etag-1"') == "superseded"
     assert stored.s3.deleted == [] and extras == {}
+
+
+# -- replaced while scanned -------------------------------------------------------
+
+def test_file_replaced_during_the_scan_gets_no_verdict(stored, extras):
+    # A save pointed the resource at a newer file while this one was scanned.
+    extras.row.extras = {"stored_filename": "routes-20261214-101500.zip"}
+    assert scan.scan_resource(RID, DATA_SHA) == "superseded"
+    assert extras == {}
+
+
+def test_direct_upload_replaced_during_the_scan_records_no_checksum(stored, extras):
+    stored.res.extras = {}
+    extras.row.url = "other.zip"
+    assert scan.scan_resource(RID, None, etag='"etag-1"') == "superseded"
+    assert extras == {}
+
+
+def test_infected_file_replaced_during_the_scan_is_deleted_but_not_the_verdict(stored, extras):
+    stored.clamd = FakeClamd("FOUND", "Eicar-Signature")
+    stored.res.extras["datastore_active"] = True
+    extras.row.extras = {"stored_filename": "routes-20261214-101500.zip"}
+    assert scan.scan_resource(RID, DATA_SHA) == "infected"
+    assert stored.s3.deleted == ["resources/res-1/routes.zip"]
+    assert extras == {} and stored.datastore_deletes == []
+    assert stored.audits == ["infected"]
+
+
+def test_current_key_follows_stored_filename():
+    row = SimpleNamespace(id="r1", url="data.csv", extras={"stored_filename": "data-20261214-101500.csv"})
+    assert us._current_key(row).endswith("/r1/data-20261214-101500.csv")
+    row.extras = {}
+    assert us._current_key(row).endswith("/r1/data.csv")

@@ -27,7 +27,7 @@
               <td>{{ h.render_datetime(file.uploaded_at, with_hours=True, with_seconds=True) }} UTC</td>
               <td>{{ file.uploaded_by or _('Unknown') }}</td>
               <td>
-                <a href="{{ file.url }}">{{ file.filename }}</a>
+                <a href="{{ file.url }}">{{ file.name }}</a>
                 {% if file.current %}<span class="badge bg-success">{{ _('Current') }}</span>{% endif %}
               </td>
               <td>{{ h.SI_number_span(file.size) if file.size else '' }}</td>

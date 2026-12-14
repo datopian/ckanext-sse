@@ -32,7 +32,7 @@ import ckan.plugins as plugins
 import ckan.plugins.toolkit as toolkit
 
 from . import upload_security as us
-from .utils import update_resource_extra
+from .utils import update_resource_extra, update_resource_extras
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +41,8 @@ SCANNED_AT_FIELD = "scanned_at"
 SIGNATURE_FIELD = "scan_signature"
 
 DIRECT_KEY = us.DIRECT_KEY
+# ckanext-s3filestore-with-ui's marker on a resource dict adopting a direct upload.
+ADOPTED_KEY = "__s3filestore_adopted"
 
 DEFAULT_ASYNC_ACTIONS = "resource_create resource_update resource_patch"
 DEFAULT_TIMEOUT = 900
@@ -79,6 +81,12 @@ class UploadScanPlugin(plugins.SingletonPlugin):
 
     def get_resource_uploader(self, data_dict):
         if not data_dict.get("upload") or isinstance(data_dict["upload"], str):
+            # package_update asks for an uploader for every resource it saves,
+            # also when called directly (scripts, whole-dataset saves) where
+            # no resource hook runs. A resource without a new file keeps its
+            # stored scan result there too.
+            if not _adopted_direct_upload(data_dict):
+                _keep_stored_fields(data_dict)
             return None
         if deferred():
             return None
@@ -117,11 +125,28 @@ def before_change(context, resource):
 _PROTECTED_FIELDS = (STATUS_FIELD, SCANNED_AT_FIELD, SIGNATURE_FIELD, us.CHECKSUM_FIELD)
 
 
+def _adopted_direct_upload(resource):
+    """Whether s3filestore marked this dict as bringing a file sent straight to
+    the bucket. Its marker is a Python object, which no API client can send."""
+    marker = resource.get(ADOPTED_KEY)
+    return marker is not None and not isinstance(
+        marker, (str, bytes, int, float, bool, list, dict))
+
+
 def _stored_resource(resource_id):
     """The saved row, locked until this save commits: a scan job finishing
-    meanwhile waits and writes its verdict after the save, not under it."""
+    meanwhile waits and writes its verdict after the save, not under it.
+
+    The dataset row is locked first, the order resource_create/update and
+    s3filestore use, so concurrent saves cannot deadlock."""
     if not resource_id:
         return None
+    row = model.Resource.get(resource_id)
+    if row is None:
+        return None
+    (model.Session.query(model.Package.id)
+     .filter(model.Package.id == row.package_id)
+     .with_for_update().first())
     return (model.Session.query(model.Resource)
             .filter(model.Resource.id == resource_id)
             .with_for_update()
@@ -238,10 +263,12 @@ def scan_resource(resource_id, sha256, etag=None):
         return "superseded"
 
     if status == "OK":
+        fields = {STATUS_FIELD: "clean", SCANNED_AT_FIELD: _now()}
         if etag is not None:
-            update_resource_extra(resource_id, us.CHECKSUM_FIELD, reader.sha256.hexdigest())
-        update_resource_extra(resource_id, STATUS_FIELD, "clean")
-        update_resource_extra(resource_id, SCANNED_AT_FIELD, _now())
+            fields[us.CHECKSUM_FIELD] = reader.sha256.hexdigest()
+        if not update_resource_extras(resource_id, fields, only_if=_still_current(key)):
+            # Replaced while it was scanned; the new file's own job decides.
+            return "superseded"
         if etag is not None:
             # The save recorded this file with its checksum pending; put the
             # checksum in the dataset history too.
@@ -258,19 +285,28 @@ def scan_resource(resource_id, sha256, etag=None):
     raise RuntimeError("clamd returned {}: {}".format(status, signature))
 
 
+def _still_current(key):
+    """Check for update_resource_extras: the row still names the scanned file."""
+    return lambda row: us._current_key(row) == key
+
+
 def _quarantine(s3, key, res, signature):
     s3.delete_object(Bucket=us._bucket(), Key=key)
-    if toolkit.asbool((res.extras or {}).get("datastore_active")):
+    # A file replaced while it was scanned is deleted too, but the verdict and
+    # the DataStore belong to the resource's newer file.
+    current = update_resource_extras(res.id, {
+        STATUS_FIELD: "infected",
+        SIGNATURE_FIELD: signature,
+        SCANNED_AT_FIELD: _now(),
+    }, only_if=_still_current(key))
+    if current and toolkit.asbool((res.extras or {}).get("datastore_active")):
         try:
             toolkit.get_action("datastore_delete")(
                 {"ignore_auth": True}, {"resource_id": res.id, "force": True})
         except toolkit.ObjectNotFound:
             pass
-    update_resource_extra(res.id, STATUS_FIELD, "infected")
-    update_resource_extra(res.id, SIGNATURE_FIELD, signature)
-    update_resource_extra(res.id, SCANNED_AT_FIELD, _now())
     _audit("infected", "Malware found in uploaded file; object deleted", res,
-           signature=signature, key=key)
+           signature=signature, key=key, replaced=not current)
     _notify(
         "🚨 Malware found in an upload, file deleted\n"
         "Dataset: {}\nResource: {} ({})\nSignature: {}".format(

@@ -104,6 +104,30 @@ def test_current_file_is_named_like_its_link_and_earlier_ones_apart(monkeypatch)
     assert [f["name"] for f in history] == ["data.csv", "data-20261211-164102.csv"]
 
 
+def test_same_second_replacement_does_not_share_the_earlier_files_name(monkeypatch):
+    import datetime
+    user = factories.Sysadmin(password="Tr0mb0ne-Yak!79-quartz")
+    dataset = factories.Dataset(user=user)
+    resource = factories.Resource(
+        package_id=dataset["id"], url="data.csv", url_type="upload", user=user)
+    for sha, stored in (("bbb", "data-20261211-164102.csv"), ("ccc", "data-20261211-164102-2.csv")):
+        helpers.call_action(
+            "resource_patch", {"user": user["name"], us._STASH_KEY: sha},
+            id=resource["id"], sha256=sha, stored_filename=stored)
+    uploaded = datetime.datetime(2026, 12, 11, 16, 41, 2, tzinfo=datetime.timezone.utc)
+
+    class S3:
+        def head_object(self, Bucket, Key):
+            return {"LastModified": uploaded}
+
+    monkeypatch.setattr(us, "_s3", S3)
+    monkeypatch.setattr(us, "_bucket", lambda: "bucket")
+
+    names = [f["name"] for f in file_history.resource_file_history(dataset["id"], resource["id"])]
+
+    assert names == ["data.csv", "data-20261211-164102.csv", "data-20261211-164102-1.csv"]
+
+
 def test_a_checksum_written_after_the_save_reaches_the_history():
     user = factories.Sysadmin(password="Tr0mb0ne-Yak!79-quartz")
     dataset = factories.Dataset(user=user)
@@ -150,3 +174,22 @@ def test_a_stale_save_does_not_undo_the_checksum_written_by_the_scan():
     saved = helpers.call_action("resource_show", id=resource["id"])
     assert (saved["sha256"], saved["scan_status"]) == ("ccc", "clean")
     assert saved["datastore_active"] is True
+
+
+def test_an_earlier_file_with_another_name_keeps_its_name(monkeypatch):
+    user = factories.Sysadmin(password="Tr0mb0ne-Yak!79-quartz")
+    dataset = factories.Dataset(user=user)
+    resource = factories.Resource(
+        package_id=dataset["id"], url="data.csv", url_type="upload", user=user)
+    helpers.call_action(
+        "resource_patch", {"user": user["name"], us._STASH_KEY: "bbb"},
+        id=resource["id"], url="routes.zip", sha256="bbb")
+
+    def no_s3():
+        raise AssertionError("no lookup needed")
+
+    monkeypatch.setattr(us, "_s3", no_s3)
+
+    history = file_history.resource_file_history(dataset["id"], resource["id"])
+
+    assert [f["name"] for f in history] == ["routes.zip", "data.csv"]

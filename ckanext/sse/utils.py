@@ -1,4 +1,5 @@
 import json
+import logging
 from sqlalchemy import bindparam
 from sqlalchemy.sql.expression import func
 from sqlalchemy.sql.functions import coalesce
@@ -6,6 +7,8 @@ from sqlalchemy.dialects.postgresql import TEXT, JSONB
 import ckan.model as model
 import ckan.lib.search as search
 import ckan.plugins.toolkit as tk
+
+log = logging.getLogger(__name__)
 
 
 def update_resource_extra(resource_id, field, value):
@@ -74,7 +77,12 @@ def update_resource_extras(resource_id, fields, only_if=None):
     model.Session.commit()
     model.Session.expire(row, ['extras'])
 
-    context = {'model': model, 'ignore_auth': True, 'validate': False, 'use_cache': False}
-    search.PackageSearchIndex().index_package(
-        tk.get_action('package_show')(context, {'id': row.package_id}))
+    # The write is committed: a failed reindex must not stop the caller's
+    # cleanup. The index catches up on the dataset's next save.
+    try:
+        context = {'model': model, 'ignore_auth': True, 'validate': False, 'use_cache': False}
+        search.PackageSearchIndex().index_package(
+            tk.get_action('package_show')(context, {'id': row.package_id}))
+    except Exception:
+        log.exception('Could not reindex dataset %s', row.package_id)
     return True

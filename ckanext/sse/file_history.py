@@ -109,24 +109,25 @@ def resource_file_history(package_id, resource_id):
             entry["size"] = resource["size"]
         current = filename
     history = []
+    current_name = os.path.basename(files[current]["url"]) if current else None
     for name in reversed(order):
         entry = dict(files[name], current=(name == current), name=name)
-        link_name = os.path.basename(entry["url"])
         if entry["current"]:
-            entry["name"] = link_name
+            entry["name"] = current_name
         else:
             # The resource link serves the current file; ask for this one.
             entry["url"] = "{}?{}".format(entry["url"], urlencode({"file": name}))
-            if name == link_name and current != name:
-                entry["name"] = _archived_name(resource_id, name)
+            if name == current_name:
+                entry["name"] = _archived_name(resource_id, name, files)
         history.append(entry)
     return history
 
 
-def _archived_name(resource_id, filename):
+def _archived_name(resource_id, filename, stored):
     """The name s3filestore downloads an earlier file under when it shares
     its name with the current one: its upload time added, from the stored
-    object, e.g. ``data-20261211-164102.csv``."""
+    object, e.g. ``data-20261211-164102.csv``, plus ``-1`` if a replacement
+    stored in the same second has that name."""
     from . import upload_security as us
 
     try:
@@ -136,4 +137,7 @@ def _archived_name(resource_id, filename):
         log.warning("Could not read the stored file %s of %s", filename, resource_id)
         return filename
     base, extension = os.path.splitext(filename)
-    return "{}-{}{}".format(base, head["LastModified"].strftime("%Y%m%d-%H%M%S"), extension)
+    stamped = "{}-{}".format(base, head["LastModified"].strftime("%Y%m%d-%H%M%S"))
+    if stamped + extension in stored:
+        return "{}-1{}".format(stamped, extension)
+    return stamped + extension

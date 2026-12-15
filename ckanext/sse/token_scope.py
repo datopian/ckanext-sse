@@ -94,6 +94,8 @@ FRONTEND_TOKEN_ACTIONS = frozenset(
         # card screenshots: same rules as editing and viewing
         "sse_dashboard_preview_update",
         "sse_dashboard_preview_show",
+        # search filter suggestions: columns of data every signed-in user can read
+        "sse_dashboard_search_suggest",
         # -- package / resource reads --
         "package_show",
         "package_list",

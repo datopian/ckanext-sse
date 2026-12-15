@@ -8,7 +8,7 @@ import logging
 from ckanext.sse import action, auth
 from ckanext.sse import cli, upload_security, upload_scan, session_policy, token_scope
 from ckanext.sse import password_policy, login_throttle, account_lifecycle, file_history
-from ckanext.sse import scim, mail_suppression, dashboards, data_access, reset_key
+from ckanext.sse import scim, mail_suppression, dashboards, data_access, reset_key, search_values
 import ckan.authz
 from ckanext.sse.blueprints import dataset, request_access_dashboard, admin, data_reuse
 from .model import (
@@ -372,7 +372,28 @@ class SsePlugin(plugins.SingletonPlugin):
     def after_resource_update(self, context, data_dict):
         upload_scan.after_change(context, data_dict)
         upload_security.after_change(context, data_dict)
+        resource = model.Resource.get(data_dict.get("id"))
+        if resource is not None:
+            search_values.resource_changed(
+                resource.id, resource.state == "active" and dashboards.eligible_package(resource.package))
         return data_dict
+
+    def before_resource_delete(self, context, resource, resources):
+        search_values.resource_removed(resource.get("id"))
+
+    # IPackageController
+    def after_dataset_update(self, context, pkg_dict):
+        # Made private or restricted: dashboard search filters stop keeping its values.
+        package = model.Package.get(pkg_dict.get("id"))
+        if package is not None and not dashboards.eligible_package(package):
+            for resource in package.resources:
+                search_values.resource_removed(resource.id)
+
+    def after_dataset_delete(self, context, pkg_dict):
+        package = model.Package.get(pkg_dict.get("id"))
+        if package is not None:
+            for resource in package.resources:
+                search_values.resource_removed(resource.id)
 
     # IClick
     def get_commands(self):

@@ -14,6 +14,7 @@ from datetime import datetime
 import ckan.plugins.toolkit as tk
 from ckan import model
 
+from . import search_values
 from .model import Dashboard, DashboardGroup, DashboardPreview, DashboardRedirect
 
 SCHEMA_VERSION = 1
@@ -52,7 +53,8 @@ NUMBER_TYPES = frozenset({
     "int", "int2", "int4", "int8", "integer", "bigint", "smallint",
     "numeric", "float4", "float8", "float", "real", "double precision",
 })
-FILTER_TYPES = ("value", "relative_date", "range")
+# Search filters have no options: viewers type a value and pick from suggestions.
+FILTER_TYPES = ("value", "relative_date", "range", "search")
 VISIBILITIES = frozenset({"private", "public"})
 
 
@@ -196,6 +198,11 @@ def auth_reorder(context, data_dict):
 
 
 def auth_showcase_targets(context, data_dict):
+    return _signed_in(context)
+
+
+def auth_search_suggest(context, data_dict):
+    # The action only reads columns of data every signed-in user can read.
     return _signed_in(context)
 
 
@@ -350,6 +357,11 @@ def _check_bindings(errors, path, bindings, fields, filters):
             and fields[column] not in NUMBER_TYPES
         ):
             errors.add(bpath, "range filters need a number column")
+        if filters[filter_id] == "search":
+            if fields is None:
+                errors.add(bpath, "search filters need a column in the DataStore")
+            elif column in fields and not search_values.is_text_type(fields[column]):
+                errors.add(bpath, "search filters need a text column")
 
 
 def _check_chart(errors, path, widget, resources, filters):
@@ -498,7 +510,13 @@ def _check_filters(errors, filters):
             errors.add(path + ".label", "is required")
         kind = f.get("type")
         if kind not in FILTER_TYPES:
-            errors.add(path + ".type", "must be value, relative_date or range")
+            errors.add(path + ".type", "must be value, relative_date, range or search")
+            continue
+        if kind == "search":
+            if f.get("options") or f.get("default_option"):
+                errors.add(path, "search filters have no options")
+            if isinstance(f.get("id"), str):
+                types[f["id"]] = kind
             continue
         options = f.get("options")
         if not isinstance(options, list) or not 1 <= len(options) <= MAX_FILTER_OPTIONS:
@@ -769,6 +787,7 @@ def dashboard_create(context, data_dict):
     )
     model.Session.add(dashboard)
     model.Session.commit()
+    search_values.sync_config(config)
     return dashboard.as_dict()
 
 
@@ -874,6 +893,8 @@ def dashboard_update(context, data_dict):
     dashboard.updated_by = _require_user(context).id
     dashboard.updated_at = datetime.utcnow()
     model.Session.commit()
+    if "config" in data_dict:
+        search_values.sync_config(dashboard.config)
     item = dashboard.as_dict()
     item["groups"] = _groups_for(dashboard.id)
     return item
@@ -1143,6 +1164,58 @@ def dashboard_preview_show(context, data_dict):
     }
 
 
+@tk.side_effect_free
+def dashboard_search_suggest(context, data_dict):
+    """Suggestions for a dashboard search filter: up to ten distinct values
+    containing the text typed, from the columns the filter is linked to.
+
+    :param sources: the linked columns, a list of up to 20
+        ``{"resource_id": ..., "column": ...}``. Columns that are not text
+        columns of data every signed-in user can read are skipped.
+    :param q: the text typed; empty gives the first values, 1 or 2 characters nothing
+    :returns: ``{"values": [...], "preparing": bool}``, values that start
+        with the text first; ``preparing`` while a column's values are
+        still being copied, which then gives no suggestions
+    """
+    tk.check_access("sse_dashboard_search_suggest", context, data_dict)
+    q = data_dict.get("q")
+    if not isinstance(q, str):
+        raise tk.ValidationError({"q": ["Missing value"]})
+    q = q.strip()
+    if len(q) > search_values.MAX_TERM_CHARS:
+        raise tk.ValidationError({"q": ["must be up to {} characters".format(search_values.MAX_TERM_CHARS)]})
+    sources = data_dict.get("sources")
+    if isinstance(sources, str):
+        try:
+            sources = json.loads(sources)
+        except ValueError:
+            raise tk.ValidationError({"sources": ["is not valid JSON"]})
+    if not isinstance(sources, list) or len(sources) > search_values.MAX_SOURCES:
+        raise tk.ValidationError({"sources": ["must be a list of at most {}".format(search_values.MAX_SOURCES)]})
+    if 0 < len(q) < search_values.MIN_TERM_CHARS:
+        return {"values": [], "preparing": False}
+
+    checked, eligible = [], {}
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        resource_id, column = source.get("resource_id"), source.get("column")
+        if not _is_str(resource_id, 100) or not _is_str(column, MAX_LABEL_CHARS):
+            continue
+        if resource_id not in eligible:
+            resource = model.Resource.get(resource_id)
+            # Whether it has a DataStore table is checked against the table itself.
+            eligible[resource_id] = (
+                resource is not None
+                and resource.state == "active"
+                and eligible_package(resource.package)
+            )
+        if eligible[resource_id] and (resource_id, column) not in checked:
+            checked.append((resource_id, column))
+    # Column types are checked against the tables themselves.
+    return search_values.suggest(checked, q)
+
+
 def get_actions():
     return {
         "sse_dashboard_create": dashboard_create,
@@ -1157,6 +1230,7 @@ def get_actions():
         "sse_dashboard_preview_update": dashboard_preview_update,
         "sse_dashboard_preview_show": dashboard_preview_show,
         "sse_dashboard_group_list": dashboard_group_list,
+        "sse_dashboard_search_suggest": dashboard_search_suggest,
     }
 
 
@@ -1174,4 +1248,5 @@ def get_auth_functions():
         "sse_dashboard_preview_update": auth_preview_update,
         "sse_dashboard_preview_show": auth_preview_show,
         "sse_dashboard_group_list": auth_group_list,
+        "sse_dashboard_search_suggest": auth_search_suggest,
     }

@@ -52,11 +52,18 @@ def _engine():
     return get_write_engine()
 
 
-def ensure_schema(conn):
-    """The schema and tables, created on first use."""
+def ensure_schema():
+    """The schema and tables, created on first use in their own transaction,
+    so a caller's rollback cannot undo them after they are marked ready."""
     global _ready
     if _ready:
         return
+    with _engine().begin() as conn:
+        _create_schema(conn)
+    _ready = True
+
+
+def _create_schema(conn):
     conn.execute(text("CREATE SCHEMA IF NOT EXISTS {}".format(SCHEMA)))
     conn.execute(text("""
         CREATE TABLE IF NOT EXISTS {s}.source (
@@ -77,20 +84,21 @@ def ensure_schema(conn):
     conn.execute(text(
         "CREATE INDEX IF NOT EXISTS value_source ON {s}.value (resource_id, column_name)".format(s=SCHEMA)
     ))
-    _ready = True
 
 
-def ensure_trigram_index(conn):
+def ensure_trigram_index():
     """The trigram index on the copied values. Built by the refresh job, never
     in a request: on a few million values it takes seconds."""
     global _indexed
     if _indexed:
         return
-    if _ensure_trgm(conn):
+    with _engine().begin() as conn:
+        if not _ensure_trgm(conn):
+            return
         conn.execute(text(
             "CREATE INDEX IF NOT EXISTS value_trgm ON {s}.value USING gin (value gin_trgm_ops)".format(s=SCHEMA)
         ))
-        _indexed = True
+    _indexed = True
 
 
 def _ensure_trgm(conn):
@@ -115,7 +123,8 @@ def _ensure_trgm(conn):
 
 
 def _ident(name):
-    return '"{}"'.format(name.replace('"', '""'))
+    # Colons are escaped so text() does not read ":name" as a bind parameter.
+    return '"{}"'.format(name.replace('"', '""').replace(":", "\\:"))
 
 
 def _table(resource_id):
@@ -170,19 +179,39 @@ def mark_queued(conn, resource_id, column, force=False):
 
 
 def enqueue(pairs):
+    """Queue refreshes. Never raises: a refresh that cannot be queued has its
+    mark cleared, so the next search or save queues it again."""
     for resource_id, column in pairs:
-        tk.enqueue_job(
-            refresh, [resource_id, column],
-            title="Search filter values of {} {}".format(resource_id, column),
-            rq_kwargs={"timeout": REFRESH_TIMEOUT, "job_id": _job_id(resource_id, column)},
-        )
+        try:
+            tk.enqueue_job(
+                refresh, [resource_id, column],
+                title="Search filter values of {} {}".format(resource_id, column),
+                rq_kwargs={"timeout": REFRESH_TIMEOUT, "job_id": _job_id(resource_id, column)},
+            )
+        except Exception:
+            log.exception("Queuing search filter values of %s %s failed", resource_id, column)
+            _release_mark(resource_id, column)
+
+
+def _release_mark(resource_id, column):
+    try:
+        with _engine().begin() as conn:
+            conn.execute(text(
+                "UPDATE {s}.source SET queued_at = NULL WHERE resource_id = :r AND column_name = :c".format(s=SCHEMA)
+            ), {"r": resource_id, "c": column})
+    except Exception:
+        log.exception("Clearing the queue mark of %s %s failed", resource_id, column)
 
 
 def refresh(resource_id, column):
     """Job: copy a column's distinct values. Readers keep the old copy until it commits."""
+    ensure_schema()
+    ensure_trigram_index()
+    if not _readable(resource_id):
+        # Made private, restricted or deleted since this was queued.
+        drop_resource(resource_id)
+        return
     with _engine().begin() as conn:
-        ensure_schema(conn)
-        ensure_trigram_index(conn)
         version = table_version(conn, resource_id)
         current = conn.execute(text(
             "SELECT version, refreshed_at FROM {s}.source WHERE resource_id = :r AND column_name = :c".format(s=SCHEMA)
@@ -216,10 +245,19 @@ def refresh(resource_id, column):
         log.info("Search filter values of %s %s: %s", resource_id, column, result.rowcount)
 
 
+def _readable(resource_id):
+    """Whether every signed-in user may read the resource's data now."""
+    from ckan import model
+    from .dashboards import eligible_package
+
+    resource = model.Resource.get(resource_id)
+    return bool(resource and resource.state == "active" and eligible_package(resource.package))
+
+
 def drop_resource(resource_id):
     """Job: forget every copy taken from a resource."""
     with _engine().begin() as conn:
-        ensure_schema(conn)
+        ensure_schema()
         for table in ("value", "source"):
             conn.execute(text("DELETE FROM {s}.{t} WHERE resource_id = :r".format(s=SCHEMA, t=table)),
                          {"r": resource_id})
@@ -229,7 +267,7 @@ def drop_resource(resource_id):
 def _copied_columns(resource_id):
     """Columns of a resource that have a copy: one indexed lookup."""
     with _engine().begin() as conn:
-        ensure_schema(conn)
+        ensure_schema()
         return [r[0] for r in conn.execute(text(
             "SELECT column_name FROM {s}.source WHERE resource_id = :r".format(s=SCHEMA)
         ), {"r": resource_id})]
@@ -314,7 +352,7 @@ def sync_config(config):
     try:
         due = []
         with _engine().begin() as conn:
-            ensure_schema(conn)
+            ensure_schema()
             for resource_id, column in sorted(pairs):
                 current = conn.execute(text(
                     "SELECT version FROM {s}.source WHERE resource_id = :r AND column_name = :c".format(s=SCHEMA)
@@ -360,7 +398,7 @@ def suggest(sources, term):
     prefix = "{}%".format(_escape_like(term))
     copied, pending, due = [], [], []
     with _engine().begin() as conn:
-        ensure_schema(conn)
+        ensure_schema()
         for resource_id, column in sources:
             if not is_text_type(_column_type(conn, resource_id, column)):
                 continue

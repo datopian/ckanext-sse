@@ -343,6 +343,8 @@ def _check_bindings(errors, path, bindings, fields, filters):
             errors.add(bpath, "unknown dashboard filter")
             continue
         _check_column(errors, bpath, column, fields)
+        if not isinstance(column, str):
+            continue
         if (
             filters[filter_id] == "relative_date"
             and fields is not None

@@ -25,7 +25,7 @@ def no_schema(monkeypatch):
 @pytest.fixture
 def search_tables():
     with search_values._engine().begin() as conn:
-        search_values.ensure_schema(conn)
+        search_values.ensure_schema()
         conn.execute(text("TRUNCATE sse_search.value, sse_search.source"))
 
 
@@ -123,6 +123,13 @@ def test_search_filter_cannot_bind_a_geojson_layer():
     with pytest.raises(logic.ValidationError, match="search filters need a column in the DataStore"):
         call("sse_dashboard_create", factories.User(password=PASSWORD), title="Homes",
              config=search_config(resource(owner), layer=layer))
+
+
+def test_search_binding_that_is_not_a_name_is_refused():
+    config = search_config(resource())
+    config["rows"][0]["cells"][0]["filter_bindings"]["address"] = []
+    with pytest.raises(logic.ValidationError, match="must be a column name"):
+        call("sse_dashboard_create", factories.User(password=PASSWORD), title="Homes", config=config)
 
 
 def test_linked_sources_cover_charts_figures_and_data_layers():
@@ -290,3 +297,41 @@ def test_untouched_resources_do_not_queue_anything(jobs_inline):
     rid = resource(copied=False)
     helpers.call_action("resource_patch", id=rid, description="No dashboard uses this")
     assert jobs_inline == []
+
+
+def test_a_refresh_queued_before_the_data_went_private_copies_nothing():
+    rid = resource(copied=False)
+    package_id = helpers.call_action("resource_show", id=rid)["package_id"]
+    helpers.call_action("package_patch", id=package_id, private=True)
+
+    search_values.refresh(rid, "Address")
+    assert _copied(rid) == set()
+
+
+def test_a_column_name_with_a_colon_is_copied():
+    owner = factories.Sysadmin(password=PASSWORD)
+    dataset = factories.Dataset(user=owner, owner_org=factories.Organization(user=owner)["id"])
+    rid = factories.Resource(package_id=dataset["id"], url="http://example.com/a.csv")["id"]
+    helpers.call_action("datastore_create", resource_id=rid, force=True,
+                        fields=[{"id": ":Address", "type": "text"}],
+                        records=[{":Address": "1 SEAFORTH ROAD, ABERDEEN, AB1 1PB"}])
+
+    search_values.refresh(rid, ":Address")
+    assert call("sse_dashboard_search_suggest", factories.User(password=PASSWORD), q="seaforth",
+                sources=sources((rid, ":Address")))["values"] == ["1 SEAFORTH ROAD, ABERDEEN, AB1 1PB"]
+
+
+def test_a_refresh_that_cannot_be_queued_is_queued_again_later(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("Redis is down")
+
+    monkeypatch.setattr(search_values.tk, "enqueue_job", broken)
+    rid = resource(copied=False)
+    user = factories.User(password=PASSWORD)
+    result = call("sse_dashboard_search_suggest", user, q="seaforth", sources=sources((rid, "Address")))
+    assert result == {"values": [], "preparing": True}
+
+    queued = []
+    monkeypatch.setattr(search_values.tk, "enqueue_job", lambda fn, args=None, **kw: queued.append(tuple(args)))
+    call("sse_dashboard_search_suggest", user, q="seaforth", sources=sources((rid, "Address")))
+    assert queued == [(rid, "Address")]

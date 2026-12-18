@@ -1,6 +1,7 @@
 from __future__ import unicode_literals
 import json
 import time
+import uuid
 import datetime
 from sqlalchemy import or_
 from ckan.common import _, asbool
@@ -564,9 +565,7 @@ def user_login(context, data_dict):
             # password policy, or ``user_create`` would reject it.
             password = generate_password()
 
-            user_name = "".join(
-                c.lower() if c.isalnum() else "_" for c in email.split("@")[0]
-            )
+            user_name = _available_user_name(session, model, email)
 
             user = tk.get_action("user_create")(
                 context,
@@ -655,6 +654,33 @@ def reactivation_request(context, data_dict):
             user.plugin_extras = extras
             session.commit()
     return neutral
+
+
+def _available_user_name(session, model, email):
+    """A free CKAN user name made from the email's local part.
+
+    ``david@example.com`` becomes ``david``, or ``david_2``, ``david_3`` and
+    so on when that name is taken, so a new user never fails to get an
+    account because someone with the same local part signed up first.
+    """
+    base = "".join(
+        c.lower() if c.isalnum() else "_" for c in email.split("@")[0]
+    )
+    # CKAN names are 2 to 100 characters; leave room for the suffix.
+    base = base[:90]
+    if len(base) < 2:
+        base = (base + "_user").lstrip("_") or "user"
+
+    def taken(name):
+        return session.query(model.User.id).filter(model.User.name == name).first() is not None
+
+    if not taken(base):
+        return base
+    for n in range(2, 1000):
+        name = "{}_{}".format(base, n)
+        if not taken(name):
+            return name
+    return "{}_{}".format(base, uuid.uuid4().hex[:8])
 
 
 def _generate_token(context, user):

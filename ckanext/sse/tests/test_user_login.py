@@ -53,6 +53,8 @@ def test_existing_account_is_reused():
     ("o'brien@example.com", "o_brien"),
     ("a@example.com", "a_user"),
     ("_@example.com", "user"),
+    ("new@example.com", "new_2"),
+    ("search@example.com", "search_2"),
 ])
 def test_name_is_valid_for_any_local_part(email, expected):
     result = login(email)

@@ -672,6 +672,9 @@ def _available_user_name(session, model, email):
         base = (base + "_user").lstrip("_") or "user"
 
     def taken(name):
+        # CKAN's name_validator refuses these even when no user has them.
+        if name in ("new", "edit", "search"):
+            return True
         return session.query(model.User.id).filter(model.User.name == name).first() is not None
 
     if not taken(base):

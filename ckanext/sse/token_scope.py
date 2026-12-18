@@ -16,6 +16,10 @@ The scope is keyed off the token *name*:
   ``is_verified_user``); the data itself is served from BigQuery. So this token
   needs ``user_extras`` and nothing else -- which is what keeps a non-expiring
   token safe.
+* ``data_api_token`` -- the token a signed-in user generates on the portal for
+  the Data API. Read-only: metadata, DataStore queries and file downloads, with
+  ``data_access`` still deciding per user what they may read. It never expires;
+  regenerating it revokes the previous one.
 
 Any other token name (a user's personal token) is left alone: it keeps the full
 rights it has today.
@@ -80,6 +84,8 @@ FRONTEND_TOKEN_ACTIONS = frozenset(
         # regenerate the user's own Smart Meter token (mints a *less*
         # privileged token; safe for the frontend to trigger)
         "smart_meter_token_create",
+        # regenerate the user's own read-only Data API token
+        "data_api_token_create",
         # -- package / resource reads --
         "package_show",
         "package_list",
@@ -125,12 +131,37 @@ FRONTEND_TOKEN_ACTIONS = frozenset(
 # data is BigQuery, not CKAN.
 SMART_METER_TOKEN_ACTIONS = frozenset({"user_extras"})
 
+# The Data API token reads data and metadata, nothing else. File downloads and
+# DataStore dumps are allowed below, as for the frontend token.
+DATA_API_TOKEN_ACTIONS = frozenset(
+    {
+        "package_show",
+        "package_list",
+        "package_search",
+        "current_package_list_with_resources",
+        "resource_show",
+        "datastore_search",
+        "datastore_search_sql",
+        "datastore_info",
+        "organization_show",
+        "organization_list",
+        "group_show",
+        "group_list",
+        "tag_list",
+        "license_list",
+    }
+)
+
 # Token name -> the only actions that name may call. A name absent here is an
 # ordinary token and keeps its full rights.
 ALLOWLISTS = {
     "frontend_token": FRONTEND_TOKEN_ACTIONS,
     "smart_meter_token": SMART_METER_TOKEN_ACTIONS,
+    "data_api_token": DATA_API_TOKEN_ACTIONS,
 }
+
+# Scoped tokens that may also GET resource files and DataStore dumps.
+DATA_PATH_TOKENS = frozenset({"frontend_token", "data_api_token"})
 
 # The name of the decoupled frontend's per-user token. Only this name is given a
 # hard expiry below.
@@ -243,10 +274,11 @@ def enforce_token_scope():
     if action is not None and action in allowed:
         return None
 
-    # The portal downloads files on the user's behalf; data_access still
-    # decides whether this user may read them.
+    # The portal downloads files on the user's behalf, and Data API users
+    # download them directly; data_access still decides whether this user may
+    # read them.
     if (
-        name == FRONTEND_TOKEN_NAME
+        name in DATA_PATH_TOKENS
         and toolkit.request.method == "GET"
         and data_access.DATA_PATH.match(toolkit.request.path or "")
     ):

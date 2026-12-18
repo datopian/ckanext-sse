@@ -292,6 +292,7 @@ class SsePlugin(plugins.SingletonPlugin):
             "search_package_list": action.search_package_list,
             "user_extras": action.user_extras,
             "smart_meter_token_create": action.smart_meter_token_create,
+            "data_api_token_create": action.data_api_token_create,
             "data_reuse_create": action.data_reuse_create,
             "data_reuse_list": action.data_reuse_list,
             "data_reuse_show": action.data_reuse_show,

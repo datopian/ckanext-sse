@@ -71,6 +71,22 @@ class TestAllowlists:
                        "api_token_list"):
             assert action not in ts.FRONTEND_TOKEN_ACTIONS
 
+    def test_frontend_may_regenerate_the_data_api_token(self):
+        assert "data_api_token_create" in ts.FRONTEND_TOKEN_ACTIONS
+
+    def test_data_api_token_only_reads(self):
+        for action in ("package_show", "package_search", "resource_show",
+                       "datastore_search", "datastore_search_sql",
+                       "datastore_info", "organization_list"):
+            assert action in ts.DATA_API_TOKEN_ACTIONS
+        for action in ("package_create", "package_patch", "resource_create",
+                       "datastore_create", "datastore_upsert",
+                       "datastore_delete", "user_show", "user_update",
+                       "user_extras", "request_access_to_dataset",
+                       "api_token_create", "api_token_list",
+                       "data_api_token_create", "smart_meter_token_create"):
+            assert action not in ts.DATA_API_TOKEN_ACTIONS
+
     def test_smart_meter_is_user_extras_only(self):
         assert ts.SMART_METER_TOKEN_ACTIONS == frozenset({"user_extras"})
 
@@ -147,6 +163,12 @@ class TestExpiry:
         claims = api_token.decode(raw)
         assert claims is not None and "exp" not in claims
 
+    def test_data_api_token_never_expires(self):
+        user = factories.User(password=STRONG_PASSWORD)
+        raw = make_token(user["name"], "data_api_token")
+        claims = api_token.decode(raw)
+        assert claims is not None and "exp" not in claims
+
     def test_a_personal_token_never_expires(self):
         user = factories.User(password=STRONG_PASSWORD)
         raw = make_token(user["name"], "my personal token")
@@ -166,3 +188,42 @@ class TestExpiry:
         raw = make_token(user["name"], "frontend_token")
         claims = api_token.decode(raw)
         assert "exp" not in claims
+
+
+@pytest.mark.ckan_config("ckan.plugins", "datastore sse")
+@pytest.mark.usefixtures("with_plugins", "sse_tables")
+class TestDataApiTokenCreate:
+    def test_generate_and_regenerate(self, app):
+        user = factories.User(password=STRONG_PASSWORD)
+        portal = {"Authorization": make_token(user["name"], "frontend_token")}
+
+        extras = app.get("/api/3/action/user_extras", headers=portal).json["result"]
+        assert extras["has_data_api_token"] is False
+
+        first = app.post("/api/3/action/data_api_token_create", json={},
+                         headers=portal).json["result"]["token"]
+        extras = app.get("/api/3/action/user_extras", headers=portal).json["result"]
+        assert extras["has_data_api_token"] is True
+        app.get("/api/3/action/organization_list", headers={"Authorization": first},
+                status=200)
+
+        second = app.post("/api/3/action/data_api_token_create", json={},
+                          headers=portal).json["result"]["token"]
+        assert second != first
+        app.get("/api/3/action/organization_list", headers={"Authorization": second},
+                status=200)
+        # The previous token was revoked.
+        assert model.ApiToken.get(api_token.decode(first)["jti"]) is None
+        assert model.ApiToken.get(api_token.decode(second)["jti"]) is not None
+        names = [t.name for t in model.Session.query(model.ApiToken)
+                 .filter(model.ApiToken.user_id == user["id"])]
+        assert names.count("data_api_token") == 1
+
+    def test_needs_a_signed_in_user(self, app):
+        app.post("/api/3/action/data_api_token_create", json={}, status=403)
+
+    def test_data_api_token_cannot_mint_tokens(self, app):
+        user = factories.User(password=STRONG_PASSWORD)
+        raw = make_token(user["name"], "data_api_token")
+        app.post("/api/3/action/data_api_token_create", json={},
+                 headers={"Authorization": raw}, status=403)

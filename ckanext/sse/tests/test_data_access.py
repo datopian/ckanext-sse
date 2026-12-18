@@ -367,9 +367,13 @@ class TestPublicDataWithoutSignIn:
         url = "/dataset/{}/resource/{}/download".format(open_pkg["id"], restricted_res["id"])
         app.get(url, status=403)
 
-    def test_private_data_is_still_refused_anonymously(self, app, world):
+    def test_private_data_is_still_left_to_ckan(self, app, world):
         pkg, res = world["private"]
-        app.get(download_url(pkg, res), status=403)
+        with app.flask_app.test_request_context(download_url(pkg, res)):
+            assert data_access.refusal(None, model.Package.get(pkg["id"])) is None
+        with pytest.raises(toolkit.NotAuthorized):
+            helpers.call_action("resource_show", {"user": "", "ignore_auth": False},
+                                id=res["id"])
 
     def test_anonymous_searches_open_data(self, app, world):
         _, res = world["open"]
@@ -388,9 +392,16 @@ class TestPublicDataWithoutSignIn:
                             aliases=alias)
         api(app, "datastore_search", {"resource_id": alias}, {}, status=403)
 
-    def test_anonymous_sql_on_open_data(self, app, world):
+    def test_anonymous_sql_stays_refused(self, app, world):
+        # Anonymous SQL was refused before sign-in was required for data.
         _, res = world["open"]
-        api(app, "datastore_search_sql", self.sql(res), {})
+        api(app, "datastore_search_sql", self.sql(res), {}, status=403)
+
+    def test_signed_in_sql_join_with_restricted_table_refused(self, app, world):
+        _, open_res = world["open"]
+        _, restricted_res = world["restricted"]
+        api(app, "datastore_search_sql", self.sql(open_res, restricted_res),
+            headers(world, "outsider"), status=403)
 
     def test_anonymous_sql_on_restricted_refused(self, app, world):
         _, res = world["restricted"]

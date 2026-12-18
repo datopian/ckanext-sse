@@ -213,8 +213,8 @@ class TestDataApiTokenCreate:
         app.get("/api/3/action/organization_list", headers={"Authorization": second},
                 status=200)
         # The previous token was revoked.
-        app.get("/api/3/action/organization_list", headers={"Authorization": first},
-                status=403)
+        assert model.ApiToken.get(api_token.decode(first)["jti"]) is None
+        assert model.ApiToken.get(api_token.decode(second)["jti"]) is not None
         names = [t.name for t in model.Session.query(model.ApiToken)
                  .filter(model.ApiToken.user_id == user["id"])]
         assert names.count("data_api_token") == 1

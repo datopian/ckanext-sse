@@ -329,6 +329,106 @@ class TestDataStore:
             headers(world, who), status=403)
 
 
+@pytest.fixture
+def public_data_open(monkeypatch):
+    monkeypatch.setenv(data_access.PUBLIC_DATA_SIGN_IN_ENV, "false")
+
+
+@pytest.mark.usefixtures("public_data_open")
+class TestPublicDataWithoutSignIn:
+    """With the flag off, anyone reads open data; restricted data is unchanged."""
+
+    SUFFIXES = ["download", "download/data.csv", "fs_download/data.csv",
+                "derived/parquet", "proxy"]
+
+    def sql(self, *resources):
+        tables = ", ".join('"{}"'.format(r["id"]) for r in resources)
+        return {"sql": "SELECT * FROM {}".format(tables)}
+
+    def test_anonymous_downloads_open_data(self, app, world):
+        pkg, res = world["open"]
+        resp = app.get(download_url(pkg, res), follow_redirects=False)
+        assert resp.status_code == 302
+
+    @pytest.mark.parametrize("suffix", SUFFIXES)
+    def test_anonymous_is_still_refused_restricted_data(self, app, world, suffix):
+        pkg, res = world["restricted"]
+        resp = app.get(download_url(pkg, res, suffix), status=403)
+        assert "signed in" in resp.body
+
+    @pytest.mark.parametrize("who", RESTRICTED_REFUSED)
+    def test_outsiders_are_still_refused_restricted_data(self, app, world, who):
+        pkg, res = world["restricted"]
+        app.get(download_url(pkg, res), headers=headers(world, who), status=403)
+
+    def test_open_url_does_not_bypass_for_restricted_resource(self, app, world):
+        open_pkg, _ = world["open"]
+        _, restricted_res = world["restricted"]
+        url = "/dataset/{}/resource/{}/download".format(open_pkg["id"], restricted_res["id"])
+        app.get(url, status=403)
+
+    def test_private_data_is_still_left_to_ckan(self, app, world):
+        pkg, res = world["private"]
+        with app.flask_app.test_request_context(download_url(pkg, res)):
+            assert data_access.refusal(None, model.Package.get(pkg["id"])) is None
+        with pytest.raises(toolkit.NotAuthorized):
+            helpers.call_action("resource_show", {"user": "", "ignore_auth": False},
+                                id=res["id"])
+
+    def test_anonymous_searches_open_data(self, app, world):
+        _, res = world["open"]
+        resp = api(app, "datastore_search", {"resource_id": res["id"]}, {})
+        assert resp.json["result"]["records"][0]["name"] == "row"
+
+    @pytest.mark.parametrize("kind", ["restricted", "private"])
+    def test_anonymous_cannot_search_restricted_or_private(self, app, world, kind):
+        _, res = world[kind]
+        api(app, "datastore_search", {"resource_id": res["id"]}, {}, status=403)
+
+    def test_anonymous_cannot_search_restricted_through_an_alias(self, app, world):
+        _, res = world["restricted"]
+        alias = "alias_" + res["id"].replace("-", "")[:12]
+        helpers.call_action("datastore_create", resource_id=res["id"], force=True,
+                            aliases=alias)
+        api(app, "datastore_search", {"resource_id": alias}, {}, status=403)
+
+    def test_anonymous_sql_stays_refused(self, app, world):
+        # Anonymous SQL was refused before sign-in was required for data.
+        _, res = world["open"]
+        api(app, "datastore_search_sql", self.sql(res), {}, status=403)
+
+    def test_signed_in_sql_join_with_restricted_table_refused(self, app, world):
+        _, open_res = world["open"]
+        _, restricted_res = world["restricted"]
+        api(app, "datastore_search_sql", self.sql(open_res, restricted_res),
+            headers(world, "outsider"), status=403)
+
+    def test_anonymous_sql_on_restricted_refused(self, app, world):
+        _, res = world["restricted"]
+        api(app, "datastore_search_sql", self.sql(res), {}, status=403)
+
+    def test_anonymous_sql_join_with_restricted_table_refused(self, app, world):
+        _, open_res = world["open"]
+        _, restricted_res = world["restricted"]
+        api(app, "datastore_search_sql", self.sql(open_res, restricted_res), {},
+            status=403)
+
+    def test_anonymous_dump_of_open_data(self, app, world):
+        _, res = world["open"]
+        resp = app.get("/datastore/dump/" + res["id"], status=200)
+        assert "row" in resp.body
+
+    def test_anonymous_dump_of_restricted_data_refused(self, app, world):
+        _, res = world["restricted"]
+        resp = app.get("/datastore/dump/" + res["id"], status=403)
+        assert "row" not in resp.body
+
+    @pytest.mark.parametrize("who", RESTRICTED_GRANTED)
+    def test_granted_users_still_read_restricted_data(self, app, world, who):
+        _, res = world["restricted"]
+        api(app, "datastore_search", {"resource_id": res["id"]}, headers(world, who))
+
+
 class TestPackageShow:
     @pytest.mark.parametrize("who,expected", [
         ("anonymous", False), ("outsider", False), ("subdomain_lookalike", False),

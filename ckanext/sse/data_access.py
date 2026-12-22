@@ -1,9 +1,11 @@
 """Who may read a resource's data: files, DataStore rows and derived outputs.
 
-Metadata stays public. Reading data needs a signed-in user, and for a
-restricted dataset one who is a sysadmin, on an allowed email domain, a
-member of the owning organisation or a dataset collaborator. Private datasets
-are left to CKAN's own checks, which run alongside this one.
+Metadata stays public. Reading a restricted dataset's data needs a signed-in
+user who is a sysadmin, on an allowed email domain, a member of the owning
+organisation or a dataset collaborator. Reading any other dataset's data needs
+a signed-in user unless ``CKANEXT__SSE__PUBLIC_DATA_REQUIRES_SIGN_IN`` is
+false. Private datasets are left to CKAN's own checks, which run alongside
+this one.
 """
 
 import hashlib
@@ -36,6 +38,10 @@ def data_path_resource(path):
 
 ALLOWED_DOMAINS_ENV = "CKANEXT__SSE__REQUEST_ACCESS_ALLOWED_EMAIL_DOMAINS"
 
+# Whether data of datasets that are not restricted needs a signed-in user.
+# Defaults to true; false lets anonymous users and scripts read it.
+PUBLIC_DATA_SIGN_IN_ENV = "CKANEXT__SSE__PUBLIC_DATA_REQUIRES_SIGN_IN"
+
 # Organisations approved by SSE for restricted data, as a JSON object mapping
 # each organisation's name to its email domains. Changed through SSE change
 # management; unset or invalid means no outside organisation is approved.
@@ -49,6 +55,10 @@ NOT_APPROVED_GRANT_MESSAGE = (
     "This user is not from an organisation approved by SSEN, so they cannot be "
     "given access to restricted data."
 )
+
+
+def public_data_requires_sign_in():
+    return tk.asbool(os.environ.get(PUBLIC_DATA_SIGN_IN_ENV, "true"))
 
 
 def allowed_email_domains():
@@ -173,6 +183,9 @@ def has_restricted_access(user_obj, package_id, owner_org):
 def refusal(user_obj, package):
     """Why ``user_obj`` may not read ``package``'s data, or ``None`` if they may."""
     if _is_anonymous(user_obj):
+        if (package is not None and not is_restricted(package)
+                and not public_data_requires_sign_in()):
+            return None
         return tk._("You must be signed in to access this data.")
     if is_restricted(package) and not has_restricted_access(
         user_obj, package.id, package.owner_org
@@ -201,7 +214,7 @@ def resource_package(resource_id):
 def auth_result(context, resource_ids):
     """Auth function result for reading the data of ``resource_ids``."""
     user_obj = context_user(context)
-    if _is_anonymous(user_obj):
+    if _is_anonymous(user_obj) and public_data_requires_sign_in():
         return {"success": False, "msg": refusal(None, None)}
     for resource_id in resource_ids:
         package = resource_package(resource_id)

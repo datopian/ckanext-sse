@@ -1,6 +1,7 @@
 from __future__ import unicode_literals
 import json
 import time
+import uuid
 import datetime
 from sqlalchemy import or_
 from ckan.common import _, asbool
@@ -564,9 +565,7 @@ def user_login(context, data_dict):
             # password policy, or ``user_create`` would reject it.
             password = generate_password()
 
-            user_name = "".join(
-                c.lower() if c.isalnum() else "_" for c in email.split("@")[0]
-            )
+            user_name = _available_user_name(session, model, email)
 
             user = tk.get_action("user_create")(
                 context,
@@ -655,6 +654,36 @@ def reactivation_request(context, data_dict):
             user.plugin_extras = extras
             session.commit()
     return neutral
+
+
+def _available_user_name(session, model, email):
+    """A free CKAN user name made from the email's local part.
+
+    ``david@example.com`` becomes ``david``, or ``david_2``, ``david_3`` and
+    so on when that name is taken, so a new user never fails to get an
+    account because someone with the same local part signed up first.
+    """
+    base = "".join(
+        c.lower() if c.isalnum() else "_" for c in email.split("@")[0]
+    )
+    # CKAN names are 2 to 100 characters; leave room for the suffix.
+    base = base[:90]
+    if len(base) < 2:
+        base = (base + "_user").lstrip("_") or "user"
+
+    def taken(name):
+        # CKAN's name_validator refuses these even when no user has them.
+        if name in ("new", "edit", "search"):
+            return True
+        return session.query(model.User.id).filter(model.User.name == name).first() is not None
+
+    if not taken(base):
+        return base
+    for n in range(2, 1000):
+        name = "{}_{}".format(base, n)
+        if not taken(name):
+            return name
+    return "{}_{}".format(base, uuid.uuid4().hex[:8])
 
 
 def _generate_token(context, user):
@@ -778,6 +807,8 @@ def user_extras(context, data_dict):
     tokens = tk.get_action("api_token_list")(ctx, {"user_id": user.name})
     result["has_smart_meter_token"] = any(
         t["name"] == SMART_METER_TOKEN_NAME for t in tokens)
+    result["has_data_api_token"] = any(
+        t["name"] == DATA_API_TOKEN_NAME for t in tokens)
 
     return result
 
@@ -786,6 +817,10 @@ def user_extras(context, data_dict):
 # ``ckanext.sse.token_scope`` to ``user_extras`` only, so even though it never
 # expires a leak grants nothing but the verification check.
 SMART_METER_TOKEN_NAME = "smart_meter_token"
+
+# The user's read-only Data API token. Scoped by ``ckanext.sse.token_scope`` to
+# data and metadata reads; never expires, regenerating revokes the previous one.
+DATA_API_TOKEN_NAME = "data_api_token"
 
 
 def smart_meter_token_create(context, data_dict):
@@ -800,20 +835,36 @@ def smart_meter_token_create(context, data_dict):
     Returned once, in ``result.token``; it cannot be read back afterwards, the
     same as any CKAN API token.
     """
+    return _regenerate_named_token(
+        SMART_METER_TOKEN_NAME,
+        _("You must be signed in to manage a Smart Meter token."))
+
+
+def data_api_token_create(context, data_dict):
+    """Generate (or regenerate) the caller's read-only Data API token.
+
+    Works like ``smart_meter_token_create``: one non-expiring token per user,
+    regenerating revokes the previous one, returned once in ``result.token``.
+    """
+    return _regenerate_named_token(
+        DATA_API_TOKEN_NAME,
+        _("You must be signed in to manage a Data API token."))
+
+
+def _regenerate_named_token(name, signed_out_message):
     current_user = tk.current_user
     if current_user is None or current_user.is_anonymous:
-        raise NotAuthorized(
-            _("You must be signed in to manage a Smart Meter token."))
+        raise NotAuthorized(signed_out_message)
 
     user_name = current_user.name
     ctx = {"model": model, "user": user_name, "auth_user_obj": current_user}
 
     for token in tk.get_action("api_token_list")(ctx, {"user_id": user_name}):
-        if token["name"] == SMART_METER_TOKEN_NAME:
+        if token["name"] == name:
             tk.get_action("api_token_revoke")(ctx, {"jti": token["id"]})
 
     created = tk.get_action("api_token_create")(
-        ctx, {"user": user_name, "name": SMART_METER_TOKEN_NAME})
+        ctx, {"user": user_name, "name": name})
 
     return {"token": created.get("token")}
 

@@ -376,6 +376,38 @@ class TestFrontendToken:
         app.get("/dataset/", headers=headers(world, "org_member", "frontend_token"), status=403)
 
 
+class TestDataApiToken:
+    """The read-only token users generate for the Data API."""
+
+    def test_reads_restricted_data_when_granted(self, app, world):
+        pkg, res = world["restricted"]
+        auth = headers(world, "org_member", "data_api_token")
+        app.get(download_url(pkg, res), headers=auth, follow_redirects=False, status=302)
+        api(app, "datastore_search", {"resource_id": res["id"]}, auth)
+        app.get("/datastore/dump/" + res["id"], headers=auth, status=200)
+
+    def test_still_needs_access(self, app, world):
+        pkg, res = world["restricted"]
+        auth = headers(world, "outsider", "data_api_token")
+        app.get(download_url(pkg, res), headers=auth, status=403)
+        api(app, "datastore_search", {"resource_id": res["id"]}, auth, status=403)
+
+    def test_reads_open_data(self, app, world):
+        pkg, res = world["open"]
+        auth = headers(world, "outsider", "data_api_token")
+        app.get(download_url(pkg, res), headers=auth, follow_redirects=False, status=302)
+        api(app, "datastore_search_sql",
+            {"sql": 'SELECT * FROM "{}"'.format(res["id"])}, auth)
+
+    def test_cannot_write(self, app, world):
+        pkg, res = world["open"]
+        auth = headers(world, "sysadmin", "data_api_token")
+        api(app, "package_patch", {"id": pkg["id"], "title": "changed"}, auth, status=403)
+        api(app, "datastore_upsert", {"resource_id": res["id"], "force": True,
+                                      "records": [{"name": "x"}]}, auth, status=403)
+        app.post(download_url(pkg, res), headers=auth, status=403)
+
+
 class TestAudit:
     def events(self, capsys):
         lines = capsys.readouterr().out.splitlines()

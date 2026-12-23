@@ -1188,6 +1188,10 @@ def user_update(up_func, context, data_dict):
 
 def expires_at(user):
     """When this user's password expires, or ``None`` if it cannot."""
+    # SSO accounts sign in through Entra, which owns their password; the
+    # local one is an unused placeholder they are not allowed to change.
+    if is_sso_user(user):
+        return None
     days = expiry_days(is_privileged(user))
     if not days:
         return None

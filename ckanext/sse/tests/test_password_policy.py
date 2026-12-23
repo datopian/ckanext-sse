@@ -409,6 +409,19 @@ class TestRotation:
         backdate(user["id"], days=pp.DEFAULT_PRIVILEGED_EXPIRY_DAYS + 1)
         assert pp.is_expired(user_obj) is True
 
+    def test_an_sso_password_never_expires(self, app):
+        """Entra owns an SSO user's password; the local one cannot be changed."""
+        user = make_user(sysadmin=True)
+        user_obj = model.User.get(user["id"])
+        user_obj.plugin_extras = {"ssen": {"entra_oid": "oid-123"}}
+        model.Session.commit()
+        backdate(user["id"], days=pp.DEFAULT_EXPIRY_DAYS + 30)
+
+        user_obj = model.User.get(user["id"])
+        assert pp.days_until_expiry(user_obj) is None
+        assert pp.is_expired(user_obj) is False
+        assert enforce_for(app, "/dataset", user) is None
+
     @pytest.mark.ckan_config("ckanext.sse.password.expiry_days", "0")
     def test_rotation_can_be_switched_off(self):
         user = make_user()
